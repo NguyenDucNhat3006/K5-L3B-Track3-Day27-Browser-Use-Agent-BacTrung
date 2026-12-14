@@ -186,6 +186,29 @@ def _update_form(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str, A
         memory.pop("_stale_fields", None)
 
 
+def _observe_panel(snapshot: Snapshot, memory: dict[str, Any]) -> None:
+    """Ghi nội dung của bảng đang mở, không lưu thông tin đăng nhập hoặc OTP."""
+    close = next((r for r in snapshot.get("refs", []) if r.get("name", "").startswith("Cất lại:")), None)
+    if not close:
+        return
+    title = close["name"].casefold()
+    body = snapshot.get("text", "").partition("Cất lại")[2].strip()
+    if not body:
+        return
+    notes = memory.setdefault("observations", {})
+    if re.search(r"tờ dặn|lời dặn|phiếu yêu cầu|lời nhắn|ghi chú", title):
+        request = body.partition(":")[2].strip() or body
+        notes["request"] = request.split("\n—")[0].strip()[:900]
+    elif re.search(r"hồ sơ|phiếu thông tin", title) or re.search(r"^hồ sơ\b", body, re.I):
+        notes["dossier"] = body[:2000]
+    elif re.search(r"quy chế|quy định bảo quản|bảng hướng dẫn", title) or re.search(r"^quy chế\b", body, re.I):
+        notes["rules"] = body[:3500]
+    else:
+        position = re.search(r"vị trí\s*(\d+)[\s:·–-]+(LC-\d{2})\b", body, re.I)
+        if position:
+            notes.setdefault("spines", {})[position[1]] = position[2].upper()
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -209,6 +232,7 @@ def update_memory(
     ctx = ctx or {}
     step = int(ctx.get("step_index") or 0)
     events = _read_page_events(memory, ctx)
+    _observe_panel(snapshot, memory)
     _read_card(snapshot.get("text", ""), memory, step)
     _track_stamp(snapshot, memory, step, events["room_changed"])
     _update_form(snapshot, memory, ctx, events)
