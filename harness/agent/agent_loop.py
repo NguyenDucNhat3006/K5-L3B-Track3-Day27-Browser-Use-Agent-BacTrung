@@ -6,6 +6,7 @@ import re
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from harness.agent.room_actions import plan_action, rule_choice
 from harness.runtime.types import LLMTools, ModelRoute, RefItem, Snapshot, StepContext
 
 
@@ -99,8 +100,15 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
     if otp:
         return {"type": "request_handoff", "ref": otp, "reason": "Chủ thẻ xác thực trên ô đang hiển thị."}
 
+    planned = plan_action(snapshot, route, ctx)
+    if planned and (planned["type"] == "done" or (ctx.get("consecutive_failures") or 0) < 2):
+        return planned
+
     system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = ctx.get("compressed_prompt") or "Hãy quan sát giao diện và trả về một hành động JSON."
+    choice = rule_choice(snapshot, ctx) if route.get("context_id") == "khi_ap" else None
+    if choice:
+        item, user_text = choice
     use_vision = bool(route.get("use_visual_decision"))
     # Reserve a call for the runtime fallback, and another when the runner may
     # invoke its image tool after receiving the action. Only the runner has the tiles.
@@ -116,7 +124,10 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
         )
         action, correction = _validate_action(_read_response(response), refs, route)
         if action is not None:
-            return action
+            if not choice or (action["type"] == "select_ref" and action.get("ref") == item["ref"]
+                              and action.get("value") and not action["value"].startswith("—")):
+                return action
+            correction = "Chỉ chọn một giá trị có trong danh sách cho đúng ref được yêu cầu."
         user_text += "\n\nTrả lại đúng một đối tượng JSON hợp lệ. " + correction
     # The runtime also owns provider and budget exceptions. Let them propagate
     # so they retain their classification and do not trigger additional paid calls.

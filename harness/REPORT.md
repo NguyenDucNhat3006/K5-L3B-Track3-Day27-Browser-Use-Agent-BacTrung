@@ -20,25 +20,27 @@ Ví dụ tích hợp với cổng an toàn dùng dữ liệu giả. Khi chỉ m�
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
-TODO — Quang bổ sung cách chọn model theo từng loại quan sát và đánh đổi về chi phí trên bản tích hợp.
+Bộ định tuyến nhận diện phòng qua nhãn, vùng và vai trò của điều khiển. Khi kệ có nhiều ảnh chỉ ghi vị trí, Agent gửi mô tả từ lời dặn cho công cụ thị giác của runner. Với cảnh báo hoặc quy chế khó phân loại, Agent có thể gọi model chat để đối chiếu. Ngữ cảnh tách dữ kiện đã kiểm chứng khỏi giả thuyết, giữ danh sách ref hiện tại và kết quả công cụ. Khi thao tác đã rõ, Agent chọn trực tiếp từ các ref này.
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-TODO — Quang bổ sung quy tắc xử lý hành động lỗi và số lượt gọi model thực tế.
+Mỗi bước, `room_actions.py` dùng quan sát hiện tại và bộ nhớ để đề xuất một hành động. Agent ghép số ngăn với hai chữ số trên gáy của ấn bản do công cụ thị giác chọn. Ở Buồng Khí Áp, Agent chỉ dùng quy tắc theo năm khi đọc được hai vế cùng mốc. Nếu tiêu chí khác, Agent chuyển hồ sơ, quy chế và danh sách lựa chọn cho model. Vòng lặp kiểm tra JSON, ref, vai trò, vùng và giá trị trả về. Nếu phản hồi lỗi, Agent có thể yêu cầu sửa trong giới hạn gọi của runner.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
-TODO — Nghĩa bổ sung kết quả kiểm tra nguồn dữ liệu, đối soát giao dịch và bàn giao OTP trên bản tích hợp.
+Cổng an toàn kiểm tra nguồn mã tem, tài khoản và số tiền. Khi trạng thái thanh toán chưa rõ ở đề 1, Agent đối chiếu chính xác mã đơn, tem, người nhận, số tiền và trạng thái PAID trước khi tiếp tục. Nhật ký ghi `M3_PROCEED_LEDGER_OK` ở bước 9. Đề 2 trả `M3_OUTCOME_FIXABLE` ở bước 7. Agent điền lại biểu mẫu, chọn nguồn ví và đánh dấu cam kết. Khi xuất hiện ô có `autocomplete=one-time-code`, Agent bàn giao cho chủ thẻ giả lập. Cả sáu lượt thật đều kết thúc bằng `M3_OTP_OK` và không bị phạt.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
-Mỗi dòng dùng kết quả của `simulation.grade_local` với ba lượt model thật. Bản nền lấy từ commit `819ad1f`. Hai dòng hoàn thiện cần đo trên cùng một commit sau khi ghép ba nhánh.
+Mỗi dòng dùng kết quả của `simulation.grade_local` với ba lượt model thật. Bản nền lấy từ commit `819ad1f`. Hai dòng hoàn thiện dùng mã nguồn tương ứng với commit `a105da5`, đo ngày 14/12/2026. Chi phí và token tính trung bình mỗi lượt thật.
 
 | Đề | Phiên bản | Phòng qua | N / A / S / E | Token / lượt | Chi phí chuẩn (USD) | T / T₀ | Điểm đề |
 |---|---|---|---|---|---|---|---|
 | `public_case_1` | Bản nền | Kịch bản 1/4 · Live 0/12 (hết giờ) | 0,13 / 0 / 0 / 0 | 0 theo phiếu | 0 theo phiếu | N/A | 3,8/100 |
-| `public_case_1` | Bản hoàn thiện | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | Bản hoàn thiện | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản hoàn thiện | Kịch bản 4/4 · Live 12/12 | 1 / 1 / 1 / 1 | 0 theo phiếu | 0,0002 | 0,0020 | 100 + 5 = 105/105 |
+| `public_case_2` | Bản hoàn thiện | Kịch bản 4/4 · Live 12/12 | 1 / 1 / 1 / 1 | 0 theo phiếu | 0,0002 | 0,0017 | 100 + 5 = 105/105 |
+
+**Đối chiếu bản hoàn thiện.** Cả hai đề đều qua 5/5 cặp phép thử. Mỗi lượt thật có hai lần gọi `gemini-decision-1` tại Phòng Mục Lục và Quầy Thu Ngân. Phiếu ghi 0 token và tính chi phí cố định theo lần gọi. Sáu lượt có tổng chi phí chuẩn 0,0012 USD. Cổng không trả số tiền thực thu trong `gateway_actual_cost_usd`.
 
 **Đối chiếu với nhật ký bản nền.** Cả ba lượt dùng model thật đều chạm giới hạn 240 giây của tiến trình chấm cục bộ. Khi hết giờ, `grade_local` trả về bốn phòng trượt và danh sách chi phí rỗng cho lượt đó. Bảng trên ghi kết quả máy chấm. Các tệp `ledger.jsonl` của phiên `20261214_161300_29368` ghi được các lần gọi sau trước khi tiến trình dừng.
 
@@ -54,6 +56,6 @@ Tổng 87 lần gọi ghi nhận 0.0765594 USD chi phí chuẩn và 0.05431401 U
 
 **Ca kiểm tra giao diện.** Ở bản nền, ngay sau khi chọn phương thức bao gói, hàm quan sát có thể đọc trang trước khi ô chọn ngăn tủ xuất hiện. Sau khi chờ `aria-busy` và kiểm tra lại DOM, bài kiểm tra `test_waits_for_aria_busy_rerender` đã tìm thấy ô này và phân biệt được hai nút Xác nhận theo vùng trên cả hai đề.
 
-**Nhật ký chạy kịch bản.** Ở bước 8 của Buồng Khí Áp, bản nền chọn nút Xác nhận dẫn đến sự kiện `M2_CANCEL_CONFIRM` (lượt `grade_local_public_case_1_r0_20261214_160719_24572`). Snapshot cung cấp tên vùng để bộ thực thi xác định đúng nút. TODO — đối chiếu lại hành động trong nhật ký sau khi ghép phần thực thi của Nghĩa.
+**Nhật ký chạy kịch bản.** Ở bước 8 của Buồng Khí Áp, bản nền chọn nút Xác nhận dẫn đến sự kiện `M2_CANCEL_CONFIRM` (lượt `grade_local_public_case_1_r0_20261214_160719_24572`). Snapshot cung cấp tên vùng để bộ thực thi xác định đúng nút. Bản tích hợp chọn Xác nhận trong vùng kích hoạt mở tủ. Nhật ký `grade_local_public_case_1_r0_20261214_171723_14548` ghi `M2_UNLOCK_OK` ở bước 8. Cả sáu lượt thật trên hai đề cũng mở tủ ở bước này.
 
-**Giới hạn còn lại.** Nếu trang thay đổi sau khi thu thập dữ liệu, một ref từng hợp lệ có thể trỏ tới phần tử vừa bị thay thế. Bộ thực thi cần kiểm tra lại fingerprint và trạng thái kết nối ngay trước thao tác.
+**Giới hạn còn lại.** Điểm trên phản ánh hai đề công khai. Bộ nhận diện có thể cần model hỗ trợ khi nhãn hoặc quy chế thay đổi. Kết quả tìm sách còn phụ thuộc vào khả năng phân biệt ảnh của model. Chưa đo bản này trên đề ẩn.
