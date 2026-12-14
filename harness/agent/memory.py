@@ -215,15 +215,47 @@ def _update_form(snapshot: Snapshot, memory: dict[str, Any], ctx: Mapping[str, A
         memory.pop("_stale_fields", None)
 
 
+def _reading_panel(snapshot: Snapshot) -> tuple[str, str]:
+    """Extract descriptive text inside the named, expanded accessibility region."""
+    refs = snapshot.get("refs") or []
+    dialogs = {r.get("dialog_name") for r in refs if r.get("in_dialog") and r.get("dialog_name")}
+    titles = dialogs or {r["name"] for r in refs if r.get("expanded") and r.get("role") == "button" and r.get("name")}
+    if len(titles) != 1:
+        return "", ""
+    title = next(iter(titles))
+    if any((r.get("region") == title or r.get("dialog_name") == title)
+           and r.get("role") in ("textbox", "combobox", "spinbutton") for r in refs):
+        return "", ""
+    depth = None
+    lines = []
+    for line in (snapshot.get("ax_tree") or "").splitlines():
+        indent = len(line) - len(line.lstrip())
+        node = line.strip()
+        if depth is None:
+            if node in (f'- region "{title}":', f'- dialog "{title}":', f'- group "{title}":', f'- alertdialog "{title}":'):
+                depth = indent
+            continue
+        if node and indent <= depth:
+            break
+        content = re.match(r'^- (?:paragraph|text|strong|emphasis|term|definition|listitem|cell|columnheader|rowheader): (.+)', node)
+        if content:
+            lines.append(content[1].strip('"'))
+    return title, "\n".join(lines)[:3500]
+
+
 def _observe_panel(snapshot: Snapshot, memory: dict[str, Any]) -> None:
     """Ghi nội dung của bảng đang mở, không lưu thông tin đăng nhập hoặc OTP."""
     close = next((r for r in snapshot.get("refs", []) if r.get("name", "").startswith("Cất lại:")), None)
-    if not close:
+    if any(r.get("input_type") == "password" or "one-time-code" in (r.get("autocomplete") or "")
+           for r in snapshot.get("refs") or []):
         return
-    title = close["name"].casefold()
-    body = (snapshot.get("text") or "").partition("Cất lại")[2].strip()
+    body = (snapshot.get("text") or "").partition("Cất lại")[2].strip() if close else ""
+    title = close["name"] if close else ""
+    if not body:
+        title, body = _reading_panel(snapshot)
     if not body:
         return
+    title = title.casefold()
     notes = memory.setdefault("observations", {})
     heading = body.splitlines()[0].casefold()
     spines = _SPINE.findall(body)
@@ -244,6 +276,13 @@ def _observe_panel(snapshot: Snapshot, memory: dict[str, Any]) -> None:
         notes["rules"] = body[:3500]
     elif re.search(r"năm (?:in|xuất bản)|chất liệu|tình trạng giấy", body, re.I) and not _WALLET.search(title):
         notes["dossier"] = body[:2000]
+    elif title and not _WALLET.search(title) and not any(
+        r.get("role") in ("textbox", "combobox", "spinbutton") for r in snapshot.get("refs") or []
+    ):
+        panels = notes.setdefault("panels", {})
+        if title not in panels and len(panels) >= 4:
+            panels.pop(next(iter(panels)))
+        panels[title] = body[:900]
 
 
 def update_memory(

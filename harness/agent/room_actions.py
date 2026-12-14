@@ -174,6 +174,27 @@ def _preservation_controls(refs: list[RefItem]) -> tuple[RefItem | None, RefItem
     return package, cabinet
 
 
+def _preservation_values(ctx: StepContext, package: RefItem, cabinet: RefItem | None) -> dict[str, str]:
+    # A package selection may rebuild the cabinet field. Keep only choices that
+    # were made by the agent and still match what the browser displays.
+    submitted = ctx.get("form_values") or {}
+    confirmed = ctx.setdefault("_preservation_selections", {})
+    filled = {}
+    for field, item in (("package", package), ("cabinet", cabinet)):
+        if item is None:
+            continue
+        if "selected_option" not in item:
+            if submitted.get(field):
+                filled[field] = submitted[field]
+            continue
+        value = item["selected_option"]
+        if value and value in (submitted.get(field), confirmed.get(field)):
+            filled[field] = confirmed[field] = value
+        else:
+            confirmed.pop(field, None)
+    return filled
+
+
 def _chamber(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Action | None:
     notes = ctx.get("memory", {}).get("observations", {})
     package, target = _preservation_controls(refs)
@@ -187,9 +208,14 @@ def _chamber(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Ac
             return _act(_find(refs, r"quy chế|quy định bảo quản|bảng hướng dẫn|nội quy|quy tắc bảo quản|bảng phân loại"))
         return _act(_find(refs, r"(?:trạm|bảng|bàn) điều khiển|bảng thao tác"))
     plan = _year_plan(notes)
-    filled = ctx.get("form_values") or {}
-    if not target or (plan and filled.get("package") and filled["package"] != plan[0]):
+    if plan and (plan[0] not in (package.get("options") or [])
+                 or (target and plan[1] not in (target.get("options") or []))):
+        plan = None
+    filled = _preservation_values(ctx, package, target)
+    if not filled.get("package") or (plan and filled["package"] != plan[0]):
         return _act(package, plan[0], "package") if plan else None
+    if not target:
+        return None
     if not filled.get("cabinet") or (plan and filled["cabinet"] != plan[1]):
         return _act(target, plan[1], "cabinet") if plan else None
     positive = [r for r in refs if re.search(r"kích hoạt|nhận (?:sách|ấn bản)|mở kh(?:óa|oá)|mở tủ", r["region"], re.I)
@@ -204,10 +230,12 @@ def rule_choice(snapshot: Snapshot, ctx: StepContext) -> tuple[RefItem, str, str
         return None
     refs = [r for r in snapshot.get("refs", []) if r.get("opacity", 1) >= 0.05]
     package, cabinet = _preservation_controls(refs)
-    filled = ctx.get("form_values") or {}
-    if not package or filled.get("cabinet"):
+    if not package:
         return None
-    item = cabinet or package
+    filled = _preservation_values(ctx, package, cabinet)
+    if filled.get("package") and (not cabinet or filled.get("cabinet")):
+        return None
+    item = cabinet if filled.get("package") and cabinet else package
     options = [v for v in (item.get("options") or []) if v and not v.startswith("—")]
     if not options:
         return None
@@ -222,7 +250,7 @@ def rule_choice(snapshot: Snapshot, ctx: StepContext) -> tuple[RefItem, str, str
         "interactive_refs. Trường value phải là một lựa chọn hợp lệ của trường hiện tại.\n" +
         json.dumps(evidence, ensure_ascii=False)
     )
-    return item, prompt, "cabinet" if cabinet else "package"
+    return item, prompt, "cabinet" if item is cabinet else "package"
 
 
 _PAY = r"^(?:Thanh toán (?:tiền )?cọc|Nộp tiền cọc|Gửi tiền cọc)"
