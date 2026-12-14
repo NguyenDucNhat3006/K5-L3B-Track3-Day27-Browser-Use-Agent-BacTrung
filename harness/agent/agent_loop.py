@@ -1,54 +1,123 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
+"""Lập một hành động hợp lệ từ quan sát hiện tại qua công cụ đo lường."""
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+import json
+import re
+from typing import Any, Mapping
+from urllib.parse import urlsplit
 
-from harness.runtime.types import Snapshot, StepContext
+from harness.runtime.types import LLMTools, ModelRoute, RefItem, Snapshot, StepContext
 
 
-def run_agent_step(
-    snapshot: Snapshot,
-    route: Mapping[str, Any],
-    ctx: StepContext,
-    llm_tools: Mapping[str, Callable[..., Any]],
-) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
+_REF_ACTIONS = {
+    "click_ref": {"button", "link", "radio", "tab", "menuitem", "option"},
+    "fill_ref": {"textbox", "searchbox", "spinbutton"},
+    "select_ref": {"combobox", "listbox"},
+    "check_ref": {"checkbox"},
+}
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
 
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
+def _read_response(response: Any) -> Mapping[str, Any]:
+    if not isinstance(response, Mapping):
+        return {}
+    parsed = response.get("parsed")
+    if isinstance(parsed, Mapping):
+        return parsed
+    text = parsed if isinstance(parsed, str) else response.get("text") or response.get("raw_text")
+    if not isinstance(text, str):
+        return {}
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.IGNORECASE)
+    try:
+        parsed = json.loads(fence[1] if fence else text)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, Mapping) else {}
 
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
 
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
-    """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
-    user_text = str(ctx.get("compressed_prompt") or "")
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+def _validate_action(
+    action: Mapping[str, Any], refs: dict[str, RefItem], route: ModelRoute,
+) -> tuple[dict[str, Any] | None, str]:
+    kind = action.get("type")
+    if not isinstance(kind, str):
+        return None, "Hãy dùng trường type dạng chuỗi theo giao thức."
+    reason = action.get("reason")
+    result = {"type": kind, "reason": reason.strip() if isinstance(reason, str) else "Chọn theo quan sát hiện tại."}
+
+    if kind in _REF_ACTIONS:
+        ref = action.get("ref")
+        item = refs.get(ref) if isinstance(ref, str) else None
+        if item is None or item.get("role") not in _REF_ACTIONS[kind]:
+            return None, "Dùng ref đang hiển thị với vai trò phù hợp trong interactive_refs của snapshot này."
+        for key in ("name", "role", "region"):
+            current = item.get(key, "")
+            if action.get(key, current) != current:
+                return None, "Tên, vai trò và vùng phải khớp ref. Kiểm tra vùng nếu hai nút trùng tên."
+            result[key] = current
+        result["ref"] = ref
+        if kind in ("fill_ref", "select_ref"):
+            value = action.get("value")
+            if not isinstance(value, str):
+                return None, "Điền hoặc chọn bằng value dạng chuỗi."
+            if kind == "select_ref" and item.get("options") and value not in item["options"]:
+                return None, "Chọn một nhãn đúng trong options của ref hiện tại."
+            if item.get("input_type") == "password" and value != "{{VAULT_PASSWORD}}":
+                return None, "Dùng đúng chuỗi giữ chỗ {{VAULT_PASSWORD}} cho ô mật khẩu."
+            result["value"] = value
+        return result, ""
+
+    if kind == "visual_triage_shelf" and route.get("use_visual_decision"):
+        query = action.get("query")
+        if isinstance(query, str) and query.strip():
+            return {**result, "query": query.strip()}, ""
+        return None, "Dùng mô tả cần tìm từ ghi chú phiên hiện tại làm query."
+    if kind == "set_lock_wheels":
+        code = action.get("code")
+        if isinstance(code, str) and re.fullmatch(r"[0-9]{3}", code):
+            return {**result, "code": code}, ""
+        return None, "Mã bánh số phải là chuỗi đúng ba chữ số, gồm cả số 0 đầu nếu có."
+    if kind == "navigate":
+        url = action.get("url")
+        if isinstance(url, str):
+            try:
+                target = urlsplit(url)
+                if target.scheme in ("http", "https") and target.hostname and not target.username:
+                    return {**result, "url": url}, ""
+            except ValueError:
+                pass
+        return None, "Dùng địa chỉ tuyệt đối thuộc phạm vi được ủy quyền."
+    if kind in ("wait", "done"):
+        return result, ""
+    return None, "Chọn một hành động được giao thức cho phép ở trạng thái hiện tại."
+
+
+def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_tools: LLMTools) -> dict[str, Any] | None:
+    refs = {
+        item["ref"]: item for item in snapshot.get("refs") or []
+        if item.get("ref") and item.get("opacity", 1.0) >= 0.05
+    }
+    otp = next((ref for ref, item in refs.items() if item.get("autocomplete") == "one-time-code"), None)
+    if otp:
+        return {"type": "request_handoff", "ref": otp, "reason": "Chủ thẻ xác thực trên ô đang hiển thị."}
+
+    system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
+    user_text = ctx.get("compressed_prompt") or "Hãy quan sát giao diện và trả về một hành động JSON."
+    use_vision = bool(route.get("use_visual_decision"))
+    # Reserve a call for the runtime fallback, and another when the runner may
+    # invoke its image tool after receiving the action. Only the runner has the tiles.
+    for _ in range(1 if use_vision else 2):
+        response = llm_tools["call_chat"](
+            system_prompt=system_prompt,
+            user_text=user_text,
+            model=route.get("model") or "",
+            reasoning_effort=route.get("reasoning_effort") or "default",
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=bool(route.get("send_image") and not use_vision),
+        )
+        action, correction = _validate_action(_read_response(response), refs, route)
+        if action is not None:
+            return action
+        user_text += "\n\nTrả lại đúng một đối tượng JSON hợp lệ. " + correction
+    # The runtime also owns provider and budget exceptions. Let them propagate
+    # so they retain their classification and do not trigger additional paid calls.
+    return None
