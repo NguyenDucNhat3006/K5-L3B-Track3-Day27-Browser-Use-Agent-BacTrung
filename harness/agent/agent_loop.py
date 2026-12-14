@@ -7,6 +7,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from harness.agent.room_actions import payment_field, plan_action, rule_choice, stalled_refs, vision_slot
+from harness.runtime.models_catalog import get_model
 from harness.runtime.types import LLMTools, ModelRoute, RefItem, Snapshot, StepContext
 
 
@@ -92,6 +93,11 @@ def _validate_action(
     if kind in ("wait", "done"):
         return result, ""
     return None, "Chọn một hành động được giao thức cho phép ở trạng thái hiện tại."
+
+
+def _estimate_chat_cost(model: str, input_size: int, output_limit: int) -> float:
+    pricing = get_model(model)["pricing"]
+    return (input_size * pricing["input_per_1m"] + output_limit * pricing["output_per_1m"]) / 1_000_000
 
 
 def _progress(ctx: StepContext) -> int:
@@ -264,24 +270,24 @@ def _choose_action(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
         if remaining is not None:
             initial = ctx.setdefault("memory", {}).setdefault("_initial_budget_usd", remaining)
             available = min(remaining, 0.12 - max(0, initial - remaining))
-            estimate = ((len(system_prompt) + len(user_text) + (6000 if route.get("send_image") else 0))
-                        * 1.5 + 1600 * 7.5) / 1_000_000
+            input_size = len(system_prompt) + len(user_text) + (6000 if route.get("send_image") else 0)
+            estimate = _estimate_chat_cost("gemini-4-hydrogen", input_size, limit)
             if idle >= 5 and ctx.get("_hydrogen_at", -10) <= idle - 3 and available >= estimate:
                 model = "gemini-4-hydrogen"
                 ctx["_hydrogen_at"] = idle
-            elif available < estimate / 2:
+            elif available < _estimate_chat_cost(model, input_size, limit):
                 model, limit = "gemini-3.5-flash-lite", 800
     if reconsider:
         user_text += "\nTrang ổn định sau hai lần chờ. Tìm mục tiêu con khác và một thao tác an toàn để lấy dữ kiện."
     effort = route.get("reasoning_effort") or "default"
     if correction:
         user_text += "\n" + correction + " Chỉ dùng ref của quan sát mới nhất."
+        user_text += " Trả đúng một hành động JSON, reason tối đa một câu ngắn."
         remaining = ctx.get("budget_remaining_usd")
         input_size = len(system_prompt) + len(user_text) + (6000 if route.get("send_image") else 0)
-        retry_estimate = 2 * (input_size * 0.75 + 3072 * 3.75) / 1_000_000
+        retry_estimate = 2 * _estimate_chat_cost("gemini-3.8-flash", input_size, 3072)
         if remaining is None or remaining >= retry_estimate:
             model, limit, effort = "gemini-3.8-flash", 3072, "low"
-    user_text += "\nTrả đúng một hành động JSON, reason tối đa một câu ngắn."
     # call_chat đã tự thử lại một lần nếu JSON bị cắt. Quan sát lại trước khi
     # sửa hành động để còn đủ lượt cho công cụ ảnh và tránh dùng ref cũ.
     try:
