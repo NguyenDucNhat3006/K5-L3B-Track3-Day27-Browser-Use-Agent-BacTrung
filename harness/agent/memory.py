@@ -79,6 +79,9 @@ _DEPOSIT = re.compile(r"mức cọc quy định[\s:]+(\d+(?:[., \u00a0]\d{3})*)\
 _DRAWER = re.compile(r"ngăn kệ số[\s:]+(\d)\b", re.I)
 _CLOSEUP = re.compile(r"(?:gáy sách in mã tem|tem lưu chiểu[^:\n]*|mã tem(?: gáy sách)?)"
                       r"[\s:]+(LC-\d{2})\b", re.I)
+_SPINE = re.compile(
+    r"\bvị trí\s*(\d+)[\s:·–-]+(?:(?:mã )?tem(?: gáy sách| lưu chiểu)?[\s:]+)?(LC-\d{2})\b", re.I
+)
 _CARRIED = re.compile(r"\bấn bản đang cầm[\s:]+(LC-\d{2})\b", re.I)
 _UNLOCKED = re.compile(r"đã mở(?: kh(?:óa|oá))? thành công|đã mở kh(?:óa|oá)\b", re.I)
 _WHEEL = re.compile(r'status "Bánh số ([123])": "?(\d)"?', re.I)
@@ -144,9 +147,10 @@ def _track_stamp(snapshot: Snapshot, memory: dict[str, Any], step: int, room_cha
         )]
         return
 
-    seen = _CLOSEUP.search(snapshot.get("text", ""))
+    text = snapshot.get("text") or ""
+    seen = _CLOSEUP.search(text) or _SPINE.search(text)
     if seen and "selected_stamp" not in memory["verified_facts"]:
-        _put_unverified(memory, "selected_stamp", seen[1].upper(), step=step, exact_text=seen[0])
+        _put_unverified(memory, "selected_stamp", seen.groups()[-1].upper(), step=step, exact_text=seen[0])
 
     # Runner có thể chuyển thẳng sang phòng mới. Lưu tổ hợp trên giao diện
     # trước khi bấm để đối chiếu với kết quả ở lần quan sát kế tiếp.
@@ -192,21 +196,27 @@ def _observe_panel(snapshot: Snapshot, memory: dict[str, Any]) -> None:
     if not close:
         return
     title = close["name"].casefold()
-    body = snapshot.get("text", "").partition("Cất lại")[2].strip()
+    body = (snapshot.get("text") or "").partition("Cất lại")[2].strip()
     if not body:
         return
     notes = memory.setdefault("observations", {})
-    if re.search(r"tờ dặn|lời dặn|phiếu yêu cầu|lời nhắn|ghi chú", title):
-        request = body.partition(":")[2].strip() or body
-        notes["request"] = request.split("\n—")[0].strip()[:900]
-    elif re.search(r"hồ sơ|phiếu thông tin", title) or re.search(r"^hồ sơ\b", body, re.I):
-        notes["dossier"] = body[:2000]
-    elif re.search(r"quy chế|quy định bảo quản|bảng hướng dẫn", title) or re.search(r"^quy chế\b", body, re.I):
+    heading = body.splitlines()[0].casefold()
+    spines = _SPINE.findall(body)
+    if len(spines) == 1:
+        slot, stamp = spines[0]
+        notes.setdefault("spines", {})[slot] = stamp.upper()
+    elif re.search(r"quy chế|quy định bảo quản|nội quy", title + " " + heading):
         notes["rules"] = body[:3500]
-    else:
-        position = re.search(r"vị trí\s*(\d+)[\s:·–-]+(LC-\d{2})\b", body, re.I)
-        if position:
-            notes.setdefault("spines", {})[position[1]] = position[2].upper()
+    elif re.search(r"hồ sơ|phiếu thông tin", title + " " + heading):
+        notes["dossier"] = body[:2000]
+    elif re.search(r"tờ dặn|lời dặn|phiếu yêu cầu|lời nhắn|ghi chú", title) or re.search(
+        r"nhờ bạn|lấy giúp|hãy tìm", heading
+    ):
+        # Chỉ bỏ dòng giới thiệu. Dấu hai chấm trong mô tả có thể phân tách các manh mối.
+        request = re.sub(r"^[^\n:]{0,100}(?:lấy giúp|nhờ bạn|yêu cầu)[^:\n]{0,40}:\s*\n", "", body, flags=re.I)
+        notes["request"] = request.split("\n—")[0].strip()[:900]
+    elif "bảng hướng dẫn" in title and re.search(r"bao gói|nhận tại", body, re.I):
+        notes["rules"] = body[:3500]
 
 
 def update_memory(
