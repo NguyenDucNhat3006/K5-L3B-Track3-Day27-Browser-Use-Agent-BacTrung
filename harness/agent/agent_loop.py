@@ -116,7 +116,63 @@ def _progress(ctx: StepContext) -> int:
     return ctx["_idle"]
 
 
+_READ_LABEL = re.compile(
+    r"(?:(?:xem|đọc|mở)\s+)?(?:mô tả(?: vật phẩm| ấn bản)?|hồ sơ(?: vật phẩm| ấn bản)?|"
+    r"phiếu (?:mô tả|thông tin|yêu cầu)(?: vật phẩm| ấn bản)?|lời (?:dặn|nhắn)|"
+    r"bảng (?:quy chế|phân loại)(?: bảo quản)?|quy chế bảo quản|thông tin (?:ấn bản|vật phẩm))", re.I
+)
+
+
+def _read_after_wait(snapshot: Snapshot, ctx: StepContext, avoid: set[str]) -> dict[str, Any] | None:
+    """Mở một nguồn thông tin chưa thử từ đúng snapshot hiện tại."""
+    notes = (ctx.get("memory") or {}).get("observations") or {}
+    visited = ctx.setdefault("_read_after_wait", set())
+    history = (ctx.get("memory") or {}).get("tried_actions_log") or []
+    refs = [r for r in snapshot.get("refs", []) if r.get("opacity", 1) >= 0.05]
+    for item in refs:
+        name = item.get("name", "")
+        if item.get("role") != "button" or not _READ_LABEL.fullmatch(name.strip()):
+            continue
+        if item.get("href") or item.get("input_type") == "submit" or item["ref"] in avoid:
+            continue
+        key = (name, item.get("region", ""))
+        if key in visited or any(e.get("name") == name and e.get("region") == key[1] for e in history):
+            continue
+        if sum((r.get("name"), r.get("region", "")) == key and r.get("role") == "button" for r in refs) != 1:
+            continue
+        field = ("rules" if re.search("quy chế|phân loại", name, re.I) else
+                 "request" if re.search("yêu cầu|lời dặn|lời nhắn", name, re.I) else "dossier")
+        if not notes.get(field):
+            visited.add(key)
+            return dict(type="click_ref", ref=item["ref"], name=name, role="button", region=key[1],
+                        reason="Đọc dữ kiện còn thiếu sau hai lần chờ trên cùng trang.")
+    return None
+
+
+def _wait_page(snapshot: Snapshot, ctx: StepContext) -> int | None:
+    refs = [r for r in snapshot.get("refs", []) if r.get("opacity", 1) >= 0.05]
+    if (not refs or snapshot.get("busy") or snapshot.get("pending_fetch") or ctx.get("last_submit_decision")
+            or any(r.get("in_dialog") or r.get("input_type") == "password" or
+                   "one-time-code" in (r.get("autocomplete") or "").lower().split() for r in refs)):
+        return None
+    controls = [(r.get("role"), r.get("name"), r.get("region"), r.get("checked"),
+                 r.get("aria_invalid"), tuple(r.get("options") or [])) for r in refs]
+    return hash((snapshot.get("url"), snapshot.get("text"), tuple(snapshot.get("alerts") or []),
+                 tuple(snapshot.get("statuses") or []), tuple(controls)))
+
+
 def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_tools: LLMTools) -> dict[str, Any] | None:
+    page = _wait_page(snapshot, ctx)
+    previous, count = ctx.pop("_last_wait", (None, 0))
+    if previous != page or page is None or (ctx.get("page_events") or {}).get("form_rebuilt"):
+        count = 0
+    action = _choose_action(snapshot, route, ctx, llm_tools, reconsider=count >= 2)
+    if page is not None and action and action.get("type") == "wait":
+        ctx["_last_wait"] = (page, count + 1)
+    return action
+
+
+def _choose_action(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_tools: LLMTools, reconsider: bool) -> dict[str, Any] | None:
     refs = {
         item["ref"]: item for item in snapshot.get("refs") or []
         if item.get("ref") and item.get("opacity", 1.0) >= 0.05
@@ -139,6 +195,10 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
                 or (can_progress and (not review or planned["type"] == "set_lock_wheels"))):
             return planned
 
+    if reconsider:
+        read = _read_after_wait(snapshot, ctx, avoid)
+        if read:
+            return read
     system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = ctx.get("compressed_prompt") or "Hãy quan sát giao diện và trả về một hành động JSON."
     choice = rule_choice(snapshot, ctx) if route.get("context_id") == "khi_ap" else None
@@ -210,6 +270,8 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
                 ctx["_hydrogen_at"] = idle
             elif available < estimate / 2:
                 model, limit = "gemini-3.5-flash-lite", 800
+    if reconsider:
+        user_text += "\nTrang ổn định sau hai lần chờ. Tìm mục tiêu con khác và một thao tác an toàn để lấy dữ kiện."
     # Reserve a call for the runtime fallback, and another when the runner may
     # invoke its image tool after receiving the action. Only the runner has the tiles.
     for _ in range(1 if use_vision or model == "gemini-4-hydrogen" else 2):
@@ -223,7 +285,9 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
             send_image=bool(route.get("send_image") and not use_vision),
         )
         action, correction = _validate_action(_read_response(response), refs, route)
-        if action is not None and action.get("ref") in avoid:
+        if reconsider and action is not None and action["type"] == "wait":
+            correction = "Trang đã ổn định. Chọn thao tác an toàn có bằng chứng để tiếp tục."
+        elif action is not None and action.get("ref") in avoid:
             correction = "Ref này vừa bị chặn hoặc lặp. Chọn điều khiển khác theo dữ kiện hiện tại."
         elif action is not None:
             if not choice:
@@ -234,6 +298,8 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
                 return action
             correction = "Chỉ chọn một giá trị có trong danh sách cho đúng ref được yêu cầu."
         user_text += "\n\nTrả lại đúng một đối tượng JSON hợp lệ. " + correction
+    if reconsider:
+        return {"type": "done", "reason": "Đã đánh giá lại trang ổn định và chưa tìm được thao tác an toàn."}
     if review:
         return {"type": "wait", "reason": "Quan sát lại sau khi model vẫn chọn thao tác đã bị chặn."}
     # The runtime also owns provider and budget exceptions. Let them propagate
