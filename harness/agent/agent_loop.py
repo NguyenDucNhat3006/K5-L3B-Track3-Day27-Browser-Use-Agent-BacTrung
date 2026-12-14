@@ -124,7 +124,8 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
             ". Đối chiếu dữ kiện còn thiếu với các bảng đã đọc. Chọn một bước khác có thể kiểm tra được. "
             "Không đoán mã, không gửi lại tiền khi chưa đối soát."
         )
-    if not choice:
+    # Giữ nguyên prompt đã nén ở lượt bình thường. Chỉ bổ sung tiến độ khi phải khôi phục.
+    if not choice and (avoid or ctx.get("consecutive_failures")):
         memory = ctx.get("memory") or {}
         notes = memory.get("observations") or {}
         known = memory.get("verified_facts") or {}
