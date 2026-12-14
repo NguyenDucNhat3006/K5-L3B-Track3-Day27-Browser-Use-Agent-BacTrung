@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Thành viên 1 | | |
-| Thành viên 2 | | |
-| Thành viên 3 | | |
+| Nguyễn Đức Nhật | 26ai.nhatnd@vinuni.edu.vn | 2A202603812 |
+| Phạm Đăng Quang | 26ai.quangpd@vinuni.edu.vn | 2A202603760 |
+| Hồ Trọng Nghĩa | 26ai.nghiaht@vinuni.edu.vn | 2A202603729 |
