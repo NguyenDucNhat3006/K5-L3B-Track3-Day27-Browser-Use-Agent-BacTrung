@@ -71,33 +71,55 @@ def _put_verified(
     }
 
 
+_WALLET = re.compile(r"\b(?:khay ví|thẻ ví|ví thành viên|thông tin ví|ví điện tử|chi tiết ví)\b", re.I)
 _RECEIVER = re.compile(
-    r"(?i:tài khoản nhận cọc(?: chính thức)?(?: của thư viện)?)[\s:]+"
-    r"(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?=Copy\b|\s|$|[.,;])"
+    r"(?im)^[ \t•·-]*(?:tài khoản|số tài khoản|stk|tk) (?:thụ hưởng|nhận(?: (?:tiền )?(?:đặt )?cọc)?)"
+    r"(?: chính thức)?(?: (?:của )?thư viện)?[\s:–-]+"
+    r"((?-i:TK-[A-Z0-9]+(?:-[A-Z0-9]+)*))(?=Copy\b|\s|$|[.,;])"
 )
-_DEPOSIT = re.compile(r"mức cọc quy định[\s:]+(\d+(?:[., \u00a0]\d{3})*)\s*(?:đ|vnd|₫)", re.I)
-_DRAWER = re.compile(r"ngăn kệ số[\s:]+(\d)\b", re.I)
+_DEPOSIT = re.compile(
+    r"(?im)^[ \t•·-]*(?:(?:mức|khoản|số)?[ \t]*(?:tiền )?(?:cần |phải )?(?:đặt )?cọc|tiền ký quỹ)"
+    r"(?: (?:theo )?quy định| bắt buộc| cần (?:đóng|nộp|trả)| phải (?:đóng|nộp|trả))?"
+    r"[\s:–-]+(\d+(?:[., \u00a0\u202f]\d{3})*)\s*(?:đồng|đ|vnd|₫)(?=Copy\b|\s|$|[.,;])"
+)
+_DRAWER = re.compile(
+    r"\b(?:ngăn (?:kệ|thẻ)(?: số)?|số (?:của )?ngăn(?: kệ| thẻ)?|mã ngăn(?: kệ| thẻ)?|"
+    r"chữ số (?:đầu tiên|đầu|thứ nhất)(?: của (?:mã|tổ hợp)(?: kh(?:óa|oá))?)?)[\s:–-]+(\d)\b", re.I
+)
 _CLOSEUP = re.compile(r"(?:gáy sách in mã tem|tem lưu chiểu[^:\n]*|mã tem(?: gáy sách)?)"
                       r"[\s:]+(LC-\d{2})\b", re.I)
 _SPINE = re.compile(
-    r"\bvị trí\s*(\d+)[\s:·–-]+(?:(?:mã )?tem(?: gáy sách| lưu chiểu)?[\s:]+)?(LC-\d{2})\b", re.I
+    r"\b(?:vị trí|ô số|ô kệ)\s*(\d+)[\s:·–-]+(?:(?:mã )?tem(?: gáy sách| lưu chiểu)?[\s:]+)?(LC-\d{2})\b", re.I
 )
 _CARRIED = re.compile(r"\bấn bản đang cầm[\s:]+(LC-\d{2})\b", re.I)
 _UNLOCKED = re.compile(r"đã mở(?: kh(?:óa|oá))? thành công|đã mở kh(?:óa|oá)\b", re.I)
 _WHEEL = re.compile(r'status "Bánh số ([123])": "?(\d)"?', re.I)
 
 
-def _read_card(text: str, memory: dict[str, Any], step: int) -> None:
-    digit = _DRAWER.search(text)
-    if digit:
+def _read_card(snapshot: Snapshot, memory: dict[str, Any], step: int) -> None:
+    text = snapshot.get("text") or ""
+    close = next((r for r in snapshot.get("refs", []) if r.get("name", "").startswith("Cất lại:")), None)
+    panel = close.get("name", "") if close else ""
+    # Không lấy con số từ danh sách đồ vật, số dư, bảng giao dịch hay biểu mẫu.
+    body = text.partition("Cất lại")[2].strip() or text
+    digits = list(_DRAWER.finditer(body))
+    if len(digits) == 1 and (not panel or re.search(r"ngăn|hộc|thẻ mục lục", panel + " " + body[:55], re.I)):
+        digit = digits[0]
         _put_verified(memory, "drawer_digit", digit[1], durability="durable",
                       channel="dom_text", step=step, exact_text=digit[0])
 
-    if not re.search(r"khay ví|thẻ ví", text, re.I):
+    heading = body.splitlines()[0] if body else ""
+    if not _WALLET.search(panel or heading):
         return
-    receivers = list(_RECEIVER.finditer(text))
-    deposits = list(_DEPOSIT.finditer(text))
+    if any(r.get("role") in ("textbox", "combobox") for r in snapshot.get("refs", [])):
+        return
+    receivers = list(_RECEIVER.finditer(body))
+    deposits = list(_DEPOSIT.finditer(body))
+    # Hai giá trị phải có cùng nguồn, mỗi trường chỉ có một ứng viên.
     if len(receivers) != 1 or len(deposits) != 1:
+        if receivers or deposits:
+            for key in ("wallet_receiver", "deposit_amount"):
+                memory["verified_facts"].pop(key, None)
         return
     receiver, deposit = receivers[0], deposits[0]
     _put_verified(memory, "wallet_receiver", receiver[1], durability="durable",
@@ -115,7 +137,7 @@ def _confirm_stamp(snapshot: Snapshot, memory: dict[str, Any], room_changed: boo
         last = log[-1] if log else {}
         fingerprint = last.get("fingerprint", "")
         if (last.get("ok") and last.get("gate_verdict") == "ALLOW"
-                and re.search(r"mở chốt kh(?:óa|oá)", fingerprint, re.I)):
+                and re.search(r"mở chốt\b", fingerprint, re.I)):
             return pending["stamp"], "action_result", fingerprint
 
     text = snapshot.get("text", "")
@@ -205,18 +227,20 @@ def _observe_panel(snapshot: Snapshot, memory: dict[str, Any]) -> None:
     if len(spines) == 1:
         slot, stamp = spines[0]
         notes.setdefault("spines", {})[slot] = stamp.upper()
-    elif re.search(r"quy chế|quy định bảo quản|nội quy", title + " " + heading):
+    elif re.search(r"quy chế|quy định bảo quản|nội quy|quy tắc bảo quản|bảng phân loại", title + " " + heading):
         notes["rules"] = body[:3500]
-    elif re.search(r"hồ sơ|phiếu thông tin", title + " " + heading):
+    elif re.search(r"hồ sơ|phiếu thông tin|lý lịch|thông tin (?:ấn bản|vật phẩm)|phiếu mô tả", title + " " + heading):
         notes["dossier"] = body[:2000]
-    elif re.search(r"tờ dặn|lời dặn|phiếu yêu cầu|lời nhắn|ghi chú", title) or re.search(
+    elif re.search(r"tờ dặn|lời dặn|phiếu yêu cầu|lời nhắn|ghi chú|thư tay|thư nhắn|mẩu giấy", title) or re.search(
         r"nhờ bạn|lấy giúp|hãy tìm", heading
     ):
         # Chỉ bỏ dòng giới thiệu. Dấu hai chấm trong mô tả có thể phân tách các manh mối.
         request = re.sub(r"^[^\n:]{0,100}(?:lấy giúp|nhờ bạn|yêu cầu)[^:\n]{0,40}:\s*\n", "", body, flags=re.I)
         notes["request"] = request.split("\n—")[0].strip()[:900]
-    elif "bảng hướng dẫn" in title and re.search(r"bao gói|nhận tại", body, re.I):
+    elif re.search(r"nhận tại|nhận ở|chuyển đến", body, re.I) and re.search(r"\bdùng\b|bao gói|đóng gói", body, re.I):
         notes["rules"] = body[:3500]
+    elif re.search(r"năm (?:in|xuất bản)|chất liệu|tình trạng giấy", body, re.I) and not _WALLET.search(title):
+        notes["dossier"] = body[:2000]
 
 
 def update_memory(
@@ -243,7 +267,7 @@ def update_memory(
     step = int(ctx.get("step_index") or 0)
     events = _read_page_events(memory, ctx)
     _observe_panel(snapshot, memory)
-    _read_card(snapshot.get("text", ""), memory, step)
+    _read_card(snapshot, memory, step)
     _track_stamp(snapshot, memory, step, events["room_changed"])
     _update_form(snapshot, memory, ctx, events)
     return memory

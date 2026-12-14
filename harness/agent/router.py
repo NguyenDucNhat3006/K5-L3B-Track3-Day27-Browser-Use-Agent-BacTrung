@@ -11,9 +11,9 @@ from harness.runtime.types import ModelRoute, RefItem, Snapshot, StepContext
 
 
 _ROOM_SIGNS = {
-    "thu_ngan": r"thu ngan|khay vi|so giao dich|dat coc|tai khoan nhan|nguon vi|thanh toan",
-    "khi_ap": r"khi ap|ho so|phieu thong tin|quy che|quy dinh bao quan|bao goi|ngan tu|mo khoa tu kinh",
-    "muc_luc": r"muc luc|hop khoa dong|banh so|ngan the|to dan|ke (?:anh|sach)|gia trung bay|vi tri \d",
+    "thu_ngan": r"thu ngan|khay vi|the vi|vi thanh vien|vi dien tu|so giao dich|dat coc|tai khoan (?:nhan|thu huong)|tien coc|nguon vi|thanh toan",
+    "khi_ap": r"khi ap|ho so|phieu thong tin|thong tin an ban|quy che|quy (?:tac|dinh) bao quan|bang phan loai|bao goi|dong goi|boc sach|ngan tu|tu nhan|mo khoa tu kinh",
+    "muc_luc": r"muc luc|hop khoa|o khoa|banh so|ngan the|hoc the|to dan|loi nhan|phieu yeu cau|ke (?:anh|sach)|gia trung bay|vi tri \d",
     "tien_sanh": r"tien sanh|tram kiem the|kiem the|dang nhap|so the|thanh vien|ma phieu|mat khau",
 }
 
@@ -38,7 +38,15 @@ def _label(text: str) -> str:
 def _room_context(refs: list[RefItem], snapshot: Snapshot) -> str | None:
     # Prefer controls and regions over prose that can mention several rooms.
     controls = [ref for ref in refs if ref.get("role") in {"button", "textbox", "combobox", "checkbox"}]
-    for group in (controls, refs):
+    if any(ref.get("input_type") == "password" for ref in controls):
+        return "tien_sanh"
+    # Khi đang xem cận cảnh, ưu tiên trường trong biểu mẫu trước tên các vật khác.
+    fields = [ref for ref in controls if ref["role"] != "button"]
+    if any(r.get("role") == "combobox" and any(
+        re.fullmatch(r"LC-\d+", option, re.I) for option in r.get("options") or []
+    ) for r in fields) and any(r.get("role") == "textbox" for r in fields):
+        return "thu_ngan"
+    for group in (fields, controls, refs):
         labels = []
         for ref in group:
             name = _label(ref.get("name", ""))
@@ -48,8 +56,6 @@ def _room_context(refs: list[RefItem], snapshot: Snapshot) -> str | None:
             if any(re.search(pattern, label) for label in labels):
                 return context
 
-    if any(ref.get("input_type") == "password" for ref in refs):
-        return "tien_sanh"
     # Room headings remain useful when a close-up temporarily replaces the controls.
     title = _label((snapshot.get("text") or "").partition("\n")[0])
     return next((context for context, pattern in _ROOM_SIGNS.items() if re.search(pattern, title)), None)
@@ -94,18 +100,25 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     subgoal = _SUBGOALS.get(context, "Xác định tác vụ từ điều khiển và vùng đang hiển thị.")
     reason = "Thao tác rõ ràng từ nhãn và trạng thái hiện tại."
 
+    remaining = ctx.get("budget_remaining_usd")
+    can_upgrade = remaining is None or remaining >= 0.02
     if has_otp:
         subgoal = "Bàn giao ô xác thực đang hiển thị cho chủ thẻ."
         reason = "Nhận diện điểm bàn giao bằng autocomplete."
-    elif stalled or page_image or ctx.get("weak_requested_upgrade") or (ctx.get("consecutive_failures") or 0) >= 2:
-        model, effort, token_limit = "gemini-3.5-flash-lite", "low", 1_200
-        reason = "Nâng bậc để xử lý lỗi lặp hoặc yêu cầu suy luận sâu hơn."
+    elif can_upgrade and (stalled or page_image or ctx.get("weak_requested_upgrade")
+                          or (ctx.get("consecutive_failures") or 0) >= 2):
+        model, effort, token_limit = "gemini-3.8-flash", "medium", 2_400
+        reason = "Cần đối chiếu ảnh hoặc tìm chiến lược khác sau khi thao tác bị lặp."
     elif snapshot.get("alerts") or any(ref.get("aria_invalid") for ref in refs):
         model, effort, token_limit = "gemini-3.1-flash-lite", "low", 1_000
         reason = "Cần đọc cảnh báo và xác định bước khôi phục từ trạng thái mới."
     elif context == "khi_ap" and any(ref.get("role") == "combobox" for ref in refs):
-        model, effort, token_limit = "gemini-3.1-flash-lite", "low", 1_000
-        reason = "Cần đối chiếu nhiều điều kiện của quy chế với lựa chọn hiện tại."
+        model = "gemini-3.8-flash" if can_upgrade else "gemini-3.5-flash-lite"
+        effort, token_limit = "medium", 2_400
+        reason = "Đối chiếu điều kiện và ngoại lệ của quy chế với hồ sơ và lựa chọn hiện tại."
+    elif context is None or context in ("muc_luc", "khi_ap", "thu_ngan"):
+        model, effort, token_limit = "gemini-3.5-flash-lite", "low", 1_400
+        reason = "Dự phòng khi có nhãn chưa biết hoặc thiếu dữ kiện."
 
     if tile_tool:
         subgoal = "Đối chiếu mô tả với ảnh kệ bằng công cụ thị giác của runner."

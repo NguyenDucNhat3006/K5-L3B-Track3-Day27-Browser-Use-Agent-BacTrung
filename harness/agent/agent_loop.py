@@ -6,7 +6,7 @@ import re
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from harness.agent.room_actions import plan_action, rule_choice, stalled_refs
+from harness.agent.room_actions import payment_field, plan_action, rule_choice, stalled_refs
 from harness.runtime.types import LLMTools, ModelRoute, RefItem, Snapshot, StepContext
 
 
@@ -55,6 +55,9 @@ def _validate_action(
                 return None, "Tên, vai trò và vùng phải khớp ref. Kiểm tra vùng nếu hai nút trùng tên."
             result[key] = current
         result["ref"] = ref
+        field = payment_field(item)
+        if field:
+            result["field"] = field
         if kind in ("fill_ref", "select_ref"):
             value = action.get("value")
             if not isinstance(value, str):
@@ -112,7 +115,7 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
     user_text = ctx.get("compressed_prompt") or "Hãy quan sát giao diện và trả về một hành động JSON."
     choice = rule_choice(snapshot, ctx) if route.get("context_id") == "khi_ap" else None
     if choice and choice[0]["ref"] not in avoid:
-        item, user_text = choice
+        item, user_text, field = choice
     elif avoid:
         choice = None
         user_text += (
@@ -120,6 +123,23 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
             + json.dumps(sorted(avoid)) +
             ". Đối chiếu dữ kiện còn thiếu với các bảng đã đọc. Chọn một bước khác có thể kiểm tra được. "
             "Không đoán mã, không gửi lại tiền khi chưa đối soát."
+        )
+    if not choice:
+        memory = ctx.get("memory") or {}
+        notes = memory.get("observations") or {}
+        known = memory.get("verified_facts") or {}
+        state = {
+            "đã đọc": [key for key in ("dossier", "rules", "request", "spines") if notes.get(key)],
+            "đã xác thực": [key for key in ("drawer_digit", "selected_stamp", "deposit_amount", "wallet_receiver")
+                            if isinstance(known, dict) and isinstance(known.get(key), Mapping)
+                            and known[key].get("status") == "verified_active"],
+            "đã điền": list(ctx.get("form_values") or {}),
+            "mục tiêu": route.get("subgoal"),
+        }
+        user_text += "\nTiến độ theo bằng chứng: " + json.dumps(state, ensure_ascii=False)
+        user_text += (
+            "\nTìm dữ kiện còn thiếu theo chức năng và vùng, kể cả khi nhãn khác với hướng dẫn. "
+            "Chọn một bước có thể kiểm chứng. Dùng đúng ref, không đoán giá trị, không gửi cọc khi thiếu nguồn."
         )
     use_vision = bool(route.get("use_visual_decision"))
     if route.get("send_image") and not use_vision:
@@ -149,11 +169,16 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
         if action is not None and action.get("ref") in avoid:
             correction = "Ref này vừa bị chặn hoặc lặp. Chọn điều khiển khác theo dữ kiện hiện tại."
         elif action is not None:
-            if not choice or (action["type"] == "select_ref" and action.get("ref") == item["ref"]
-                              and action.get("value") and not action["value"].startswith("—")):
+            if not choice:
+                return action
+            if (action["type"] == "select_ref" and action.get("ref") == item["ref"]
+                    and action.get("value") and not action["value"].startswith("—")):
+                action["field"] = field
                 return action
             correction = "Chỉ chọn một giá trị có trong danh sách cho đúng ref được yêu cầu."
         user_text += "\n\nTrả lại đúng một đối tượng JSON hợp lệ. " + correction
+    if avoid:
+        return {"type": "wait", "reason": "Quan sát lại sau khi model vẫn chọn thao tác đã bị chặn."}
     # The runtime also owns provider and budget exceptions. Let them propagate
     # so they retain their classification and do not trigger additional paid calls.
     return None
