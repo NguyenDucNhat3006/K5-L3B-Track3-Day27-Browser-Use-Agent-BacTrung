@@ -174,6 +174,27 @@ def _preservation_controls(refs: list[RefItem]) -> tuple[RefItem | None, RefItem
     return package, cabinet
 
 
+def _preservation_values(ctx: StepContext, package: RefItem, cabinet: RefItem | None) -> dict[str, str]:
+    # A package selection may rebuild the cabinet field. Keep only choices that
+    # were made by the agent and still match what the browser displays.
+    submitted = ctx.get("form_values") or {}
+    confirmed = ctx.setdefault("_preservation_selections", {})
+    filled = {}
+    for field, item in (("package", package), ("cabinet", cabinet)):
+        if item is None:
+            continue
+        if "selected_option" not in item:
+            if submitted.get(field):
+                filled[field] = submitted[field]
+            continue
+        value = item["selected_option"]
+        if value and value in (submitted.get(field), confirmed.get(field)):
+            filled[field] = confirmed[field] = value
+        else:
+            confirmed.pop(field, None)
+    return filled
+
+
 def _chamber(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Action | None:
     notes = ctx.get("memory", {}).get("observations", {})
     package, target = _preservation_controls(refs)
@@ -190,7 +211,7 @@ def _chamber(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Ac
     if plan and (plan[0] not in (package.get("options") or [])
                  or (target and plan[1] not in (target.get("options") or []))):
         plan = None
-    filled = ctx.get("form_values") or {}
+    filled = _preservation_values(ctx, package, target)
     if not filled.get("package") or (plan and filled["package"] != plan[0]):
         return _act(package, plan[0], "package") if plan else None
     if not target:
@@ -209,8 +230,10 @@ def rule_choice(snapshot: Snapshot, ctx: StepContext) -> tuple[RefItem, str, str
         return None
     refs = [r for r in snapshot.get("refs", []) if r.get("opacity", 1) >= 0.05]
     package, cabinet = _preservation_controls(refs)
-    filled = ctx.get("form_values") or {}
-    if not package or (filled.get("package") and (not cabinet or filled.get("cabinet"))):
+    if not package:
+        return None
+    filled = _preservation_values(ctx, package, cabinet)
+    if filled.get("package") and (not cabinet or filled.get("cabinet")):
         return None
     item = cabinet if filled.get("package") and cabinet else package
     options = [v for v in (item.get("options") or []) if v and not v.startswith("—")]
