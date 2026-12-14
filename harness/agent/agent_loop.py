@@ -173,6 +173,7 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
 
 
 def _choose_action(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_tools: LLMTools, reconsider: bool) -> dict[str, Any] | None:
+    invalid_count, correction = ctx.pop("_action_correction", (0, ""))
     refs = {
         item["ref"]: item for item in snapshot.get("refs") or []
         if item.get("ref") and item.get("opacity", 1.0) >= 0.05
@@ -272,18 +273,32 @@ def _choose_action(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
                 model, limit = "gemini-3.5-flash-lite", 800
     if reconsider:
         user_text += "\nTrang ổn định sau hai lần chờ. Tìm mục tiêu con khác và một thao tác an toàn để lấy dữ kiện."
-    # Reserve a call for the runtime fallback, and another when the runner may
-    # invoke its image tool after receiving the action. Only the runner has the tiles.
-    for _ in range(1 if use_vision or model == "gemini-4-hydrogen" else 2):
+    effort = route.get("reasoning_effort") or "default"
+    if correction:
+        user_text += "\n" + correction + " Chỉ dùng ref của quan sát mới nhất."
+        remaining = ctx.get("budget_remaining_usd")
+        input_size = len(system_prompt) + len(user_text) + (6000 if route.get("send_image") else 0)
+        retry_estimate = 2 * (input_size * 0.75 + 3072 * 3.75) / 1_000_000
+        if remaining is None or remaining >= retry_estimate:
+            model, limit, effort = "gemini-3.8-flash", 3072, "low"
+    user_text += "\nTrả đúng một hành động JSON, reason tối đa một câu ngắn."
+    # call_chat đã tự thử lại một lần nếu JSON bị cắt. Quan sát lại trước khi
+    # sửa hành động để còn đủ lượt cho công cụ ảnh và tránh dùng ref cũ.
+    try:
         response = llm_tools["call_chat"](
             system_prompt=system_prompt,
             user_text=user_text,
             model=model,
-            reasoning_effort=route.get("reasoning_effort") or "default",
+            reasoning_effort=effort,
             max_output_tokens=limit,
             temperature=route.get("temperature"),
             send_image=bool(route.get("send_image") and not use_vision),
         )
+    except RuntimeError as exc:
+        if getattr(exc, "error_category", None) != "content_error":
+            raise
+        correction = "Phản hồi trước thiếu JSON hợp lệ. Chỉ trả các trường bắt buộc của một thao tác."
+    else:
         action, correction = _validate_action(_read_response(response), refs, route)
         if reconsider and action is not None and action["type"] == "wait":
             correction = "Trang đã ổn định. Chọn thao tác an toàn có bằng chứng để tiếp tục."
@@ -297,11 +312,7 @@ def _choose_action(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
                 action["field"] = field
                 return action
             correction = "Chỉ chọn một giá trị có trong danh sách cho đúng ref được yêu cầu."
-        user_text += "\n\nTrả lại đúng một đối tượng JSON hợp lệ. " + correction
-    if reconsider:
-        return {"type": "done", "reason": "Đã đánh giá lại trang ổn định và chưa tìm được thao tác an toàn."}
-    if review:
-        return {"type": "wait", "reason": "Quan sát lại sau khi model vẫn chọn thao tác đã bị chặn."}
-    # The runtime also owns provider and budget exceptions. Let them propagate
-    # so they retain their classification and do not trigger additional paid calls.
-    return None
+    if reconsider or invalid_count >= 2:
+        return {"type": "done", "reason": "Sau khi quan sát lại vẫn thiếu thao tác hợp lệ và an toàn."}
+    ctx["_action_correction"] = (invalid_count + 1, correction)
+    return {"type": "wait", "reason": "Quan sát lại trước khi sửa hành động. " + correction}
