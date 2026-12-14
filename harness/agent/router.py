@@ -110,7 +110,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model, effort, token_limit = "gemini-3.8-flash", "medium", 2_400
         reason = "Cần đối chiếu ảnh hoặc tìm chiến lược khác sau khi thao tác bị lặp."
     elif snapshot.get("alerts") or any(ref.get("aria_invalid") for ref in refs):
-        model, effort, token_limit = "gemini-3.1-flash-lite", "low", 1_000
+        model = "gemini-3.8-flash" if can_upgrade else "gemini-3.5-flash-lite"
+        effort, token_limit = "low", 2_400
         reason = "Cần đọc cảnh báo và xác định bước khôi phục từ trạng thái mới."
     elif context == "khi_ap" and any(ref.get("role") == "combobox" for ref in refs):
         model = "gemini-3.8-flash" if can_upgrade else "gemini-3.5-flash-lite"
