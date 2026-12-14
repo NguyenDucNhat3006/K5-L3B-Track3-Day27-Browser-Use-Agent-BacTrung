@@ -64,6 +64,18 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     for it in raw["items"]:
         if float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY:
             continue
+        selected = None
+        if it["role"] == "combobox":
+            name = it["accessible_name"]
+            selected = selections.get(name)
+            if selected is None:
+                # With a wrapping <label>, DOM text also contains the option labels.
+                # Chromium's accessible name excludes those child options.
+                options_text = "".join("".join(option.split()) for option in it["options"] or [])
+                stem = "".join(name.split()).removesuffix(options_text)
+                matches = [value for label, value in selections.items() if "".join(label.split()) == stem]
+                if len(matches) == 1:
+                    selected = matches[0]
         refs.append({
             "ref": it["ref"],
             "role": it["role"],
@@ -79,8 +91,7 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "expanded": it.get("expanded") == "true",
             "described_by": it["described_by"],
             "options": it["options"],
-            **({"selected_option": selections[it["accessible_name"]]}
-               if it["role"] == "combobox" and selections.get(it["accessible_name"]) in (it["options"] or []) else {}),
+            **({"selected_option": selected} if selected is not None and selected in (it["options"] or []) else {}),
             "checked": it["checked"],
             "href": it["href"],
             "src": it["src"],
