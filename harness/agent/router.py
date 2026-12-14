@@ -86,14 +86,20 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         context = "muc_luc"
     # Công cụ của runner đọc các ảnh có nhãn kết thúc bằng "vị trí N", đánh số từ 1.
     # Nếu kệ không theo định dạng này, dùng ảnh trang và ref thật qua model chat.
-    numbers = sorted(int(m[1]) for image in images
-                     if (m := re.search(r"vị trí (\d)$", image.get("name", ""), re.I)))
-    tile_tool = needs_vision and len(numbers) >= 2 and numbers == list(range(1, len(numbers) + 1))
+    tiles = [(int(m[1]), image.get("src") or "") for image in images
+             if (m := re.search(r"vị trí (\d)$", image.get("name", ""), re.I))]
+    numbers = sorted(number for number, _ in tiles)
+    tile_tool = (not sensitive and (needs_vision or context == "muc_luc") and len(numbers) >= 2
+                 and numbers == list(range(1, len(numbers) + 1))
+                 and all(not src or (src.startswith("/") and not src.startswith("//")) for _, src in tiles))
     stalled = bool(stalled_refs(refs, ctx))
-    page_image = (
-        not tile_tool and context in ("muc_luc", "khi_ap") and (needs_vision or stalled)
-        and not sensitive
-    )
+    # Named images and buttons may share a board even when its labels say nothing
+    # about the features to compare. Use the screenshot to pair them spatially.
+    buttons = [r for r in refs if r.get("role") == "button"]
+    visual_board = (len(images) >= 2 and len(buttons) >= 2
+                    and context in (None, "muc_luc", "khi_ap"))
+    needs_orientation = context in (None, "muc_luc", "khi_ap") and (stalled or ctx.get("_idle", 0) >= 3)
+    page_image = not sensitive and not tile_tool and (visual_board or needs_vision or needs_orientation)
 
     model = cheapest_chat_model()
     effort, token_limit = "none", 512

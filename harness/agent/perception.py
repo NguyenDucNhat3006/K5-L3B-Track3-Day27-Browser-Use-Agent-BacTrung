@@ -15,15 +15,17 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     snap_id = f"s{seq}"
     for _ in range(2):
         settled = wait_dom_settled(page, quiet_ms=80, timeout_ms=2000)
+        if not settled.get("settled"):
+            continue
         raw = collect_raw(page, snap_id)
-        if settled.get("settled") and not raw.get("busy") and not raw.get("pending_fetch"):
+        if not raw.get("busy") and not raw.get("pending_fetch"):
             break
     else:
         # Không phát hành ref có thể trỏ vào DOM đang bị thay thế.
         return {
             "snapshot_id": snap_id, "refs": [], "text": "", "ax_tree": "",
             "alerts": [], "statuses": ["Trang đang cập nhật. Cần quan sát lại."],
-            "url": str(raw.get("url") or ""),
+            "url": str(page.url), "busy": True,
         }
 
     refs: list[RefItem] = []
@@ -36,11 +38,13 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "name": it["accessible_name"],
             "region": it["region"],
             "in_dialog": it["in_dialog"],
+            "dialog_name": it.get("dialog_name") or "",
             "tag": it["tag"],
             "input_type": it["input_type"],
             "native_id": it["native_id"],
             "autocomplete": it["autocomplete"],
             "aria_invalid": it["aria_invalid"],
+            "expanded": it.get("expanded") == "true",
             "described_by": it["described_by"],
             "options": it["options"],
             "checked": it["checked"],

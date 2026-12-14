@@ -82,7 +82,7 @@ def _refs_json(refs: list[dict[str, Any]]) -> str:
     # Keep identifiers, labels and regions ahead of optional ref details when
     # the list itself is too long to fit in its share of the prompt.
     if sum(len(line) + 2 for line in packed) + 4 > 22_000:
-        keys = ("ref", "role", "name", "region", "autocomplete", "aria_invalid")
+        keys = ("ref", "role", "name", "region", "autocomplete", "aria_invalid", "center_xy")
         packed = [_json({key: ref[key] for key in keys if key in ref}) for ref in refs]
     return _bounded_items(packed, 22_000, "[]")
 
@@ -101,6 +101,15 @@ def compress_context(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, de
             {key: value for key, value in ref.items() if key not in {"bbox", "src", "href", "fingerprint", "native_id"}}
             for ref in snapshot.get("refs") or [] if ref.get("opacity", 1.0) >= 0.05
         ]
+
+    if route.get("send_image") and not route.get("use_visual_decision"):
+        boxes = {r.get("ref"): r.get("bbox") for r in snapshot.get("refs") or []}
+        for ref in refs:
+            box = boxes.get(ref.get("ref"))
+            if isinstance(box, dict) and all(isinstance(box.get(k), (int, float))
+                                             for k in ("x", "y", "width", "height")):
+                ref["center_xy"] = [round(box["x"] + box["width"] / 2),
+                                    round(box["y"] + box["height"] / 2)]
 
     prefix = default_prompt.rpartition("\n<current_snapshot>")[0]
     if not prefix:
@@ -135,7 +144,14 @@ def compress_context(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, de
     for tag, limit in zip(tags, limits):
         text = sections.get(tag, "")
         if tag == "room_context":
-            text = _room_context(text, limit)
+            notes = (ctx.get("memory") or {}).get("observations") or {}
+            # The runner only remembers panels whose close button it recognises.
+            # Retain additional readings even when navigation or region labels change.
+            evidence = [f"{key}: {notes[key]}" for key in ("request", "dossier", "rules")
+                        if notes.get(key) and notes[key] not in text]
+            evidence.extend(f"{key}: {body}" for key, body in (notes.get("panels") or {}).items())
+            extra = _limit_lines("\n".join(evidence), 2200)
+            text = _room_context(text, limit - len(extra) - 1) + "\n" + extra
         elif tag == "unverified_hypotheses":
             header, sep, evidence = text.partition("\n")
             if sep and not text.startswith(("[", "{")):
