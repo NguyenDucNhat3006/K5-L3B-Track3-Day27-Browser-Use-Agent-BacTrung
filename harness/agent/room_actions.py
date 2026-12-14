@@ -9,7 +9,7 @@ from harness.runtime.types import Action, ModelRoute, RefItem, Snapshot, StepCon
 
 
 def stalled_refs(refs: list[RefItem], ctx: StepContext) -> set[str]:
-    """Dùng vân tay ổn định qua nhiều snapshot, rồi trả lại ref của trang hiện tại."""
+    """So sánh các chu kỳ theo vân tay, dù ref đã thay đổi sau mỗi lần dựng trang."""
     events = ctx.get("page_events") or {}
     if events.get("form_rebuilt") or events.get("room_changed"):
         return set()
@@ -17,21 +17,23 @@ def stalled_refs(refs: list[RefItem], ctx: StepContext) -> set[str]:
     if not history:
         return set()
     last = history[-1]
-    recent = [entry.get("fingerprint") for entry in history[-4:]]
     avoid = set()
     if str(last.get("gate_verdict", "")).startswith("BLOCK"):
-        avoid.add(recent[-1])
-    # Xoay cùng một bánh nhiều lần là hợp lệ. Chỉ xét các thao tác giao diện
-    # lặp và chu kỳ mở/cất liên tiếp, không loại các bước trong hàng đợi bánh số.
-    if len(recent) >= 2 and recent[-1] == recent[-2] and not re.search(
-        r"^Bánh số", last.get("name", ""), re.I
-    ):
-        avoid.add(recent[-1])
-    if len(recent) == 4 and recent[:2] == recent[2:] and last.get("name", "").startswith("Cất lại:"):
-        avoid.add(recent[-2])
-    avoid.discard(None)
-    avoid.discard("")
-    return {r["ref"] for r in refs if r.get("fingerprint") in avoid}
+        avoid.add(last.get("fingerprint"))
+    recent = []
+    for entry in reversed(history[-12:]):
+        if (entry.get("room") != last.get("room") or not entry.get("fingerprint")
+                or re.search(r"^Bánh số", entry.get("name", ""), re.I)):
+            break
+        recent.append(entry["fingerprint"])
+    # Sau hai vòng A-B-C-A-B-C, loại A ở bước tiếp theo. Luôn cho phép
+    # đóng bảng để trở về phòng và kiểm tra những manh mối khác.
+    for size in range(1, len(recent) // 2 + 1):
+        if recent[:size] == recent[size:2 * size]:
+            avoid.add(recent[size - 1])
+            break
+    return {r["ref"] for r in refs if r.get("fingerprint") and r["fingerprint"] in avoid
+            and not r.get("name", "").startswith("Cất lại:")}
 
 
 def _find(refs: list[RefItem], pattern: str, role: str = "button") -> RefItem | None:
@@ -39,7 +41,7 @@ def _find(refs: list[RefItem], pattern: str, role: str = "button") -> RefItem | 
     return matches[0] if len(matches) == 1 else None
 
 
-def _act(item: RefItem | None, value: str | None = None) -> Action | None:
+def _act(item: RefItem | None, value: str | None = None, field: str = "") -> Action | None:
     if not item:
         return None
     kind = {"textbox": "fill_ref", "combobox": "select_ref", "checkbox": "check_ref"}.get(
@@ -51,6 +53,8 @@ def _act(item: RefItem | None, value: str | None = None) -> Action | None:
         if not value or (kind == "select_ref" and value not in (item.get("options") or [])):
             return None
         action["value"] = value
+    if field:
+        action["field"] = field
     return action
 
 
@@ -111,7 +115,7 @@ def _shelf(snapshot: Snapshot, refs: list[RefItem], ctx: StepContext,
     if not slot and not route.get("use_visual_decision") and len(spines) == 1:
         stamp = next(iter(spines.values()))
     if close:
-        pull = _find(refs, r"^Kéo ngăn")
+        pull = _find(refs, r"^Kéo (?:ngăn|tay nắm)|^Mở ngăn")
         if pull:
             return _act(pull)
         unlock = _find(refs, r"^Mở chốt")
@@ -122,9 +126,9 @@ def _shelf(snapshot: Snapshot, refs: list[RefItem], ctx: StepContext,
             return {"type": "set_lock_wheels", "code": code, "reason": "Ghép số ngăn và tem của ấn bản đã chọn."}
         return _act(close)
     if not request:
-        return _act(_find(refs, r"tờ dặn|lời dặn|phiếu yêu cầu|lời nhắn|ghi chú|thư tay"))
+        return _act(_find(refs, r"tờ dặn|lời dặn|phiếu yêu cầu|lời nhắn|ghi chú|thư tay|thư nhắn|mẩu giấy"))
     if not digit:
-        return _act(_find(refs, r"ngăn thẻ|ngăn kéo"))
+        return _act(_find(refs, r"ngăn thẻ|ngăn kéo|hộc thẻ|hộc mục lục"))
     if stamp:
         return _act(_find(refs, r"hộp kh(?:óa|oá)|ổ kh(?:óa|oá)"))
     if slot:
@@ -151,37 +155,55 @@ def _year_plan(notes: dict[str, Any]) -> tuple[str, str] | None:
     return active[0] if len(active) == 1 else None
 
 
+def _preservation_controls(refs: list[RefItem]) -> tuple[RefItem | None, RefItem | None]:
+    """Phân biệt vai trò qua nhãn rồi đối chiếu các lựa chọn trong cùng biểu mẫu."""
+    boxes = [r for r in refs if r["role"] == "combobox"]
+    package = _find(boxes, r"bao gói|đóng gói|bọc sách|vật liệu bọc|cách bọc|phương thức bảo quản", "combobox")
+    cabinet = _find(boxes, r"ngăn tủ|ngăn nhận|tủ nhận|khoang tủ|vị trí nhận", "combobox")
+    if not cabinet:
+        matches = [r for r in boxes if any(re.match(r"^(?:ngăn|khoang|tủ)\b", v, re.I)
+                                          for v in r.get("options") or [])]
+        if len(matches) == 1:
+            cabinet = matches[0]
+    if not package:
+        matches = [r for r in boxes if r != cabinet and any(
+            re.match(r"^(?:hộp|bìa|túi|giấy|bao|màng)\b", v, re.I) for v in r.get("options") or []
+        )]
+        if len(matches) == 1:
+            package = matches[0]
+    return package, cabinet
+
+
 def _chamber(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Action | None:
     notes = ctx.get("memory", {}).get("observations", {})
-    package = _find(refs, r"bao gói", "combobox")
+    package, target = _preservation_controls(refs)
     if not package:
         if close:
-            return _act(close)
+            # Không đóng một bảng điều khiển chỉ vì tên ô chọn đã thay đổi.
+            return None if any(r["role"] == "combobox" for r in refs) else _act(close)
         if not notes.get("dossier"):
-            return _act(_find(refs, r"hồ sơ|phiếu thông tin"))
+            return _act(_find(refs, r"hồ sơ|phiếu thông tin|lý lịch|thông tin (?:ấn bản|vật phẩm)|phiếu mô tả"))
         if not notes.get("rules"):
-            return _act(_find(refs, r"quy chế|quy định bảo quản|bảng hướng dẫn|nội quy"))
-        return _act(_find(refs, r"trạm điều khiển|bảng điều khiển"))
+            return _act(_find(refs, r"quy chế|quy định bảo quản|bảng hướng dẫn|nội quy|quy tắc bảo quản|bảng phân loại"))
+        return _act(_find(refs, r"(?:trạm|bảng|bàn) điều khiển|bảng thao tác"))
     plan = _year_plan(notes)
     filled = ctx.get("form_values") or {}
-    target = _find(refs, r"ngăn tủ", "combobox")
     if not target or (plan and filled.get("package") and filled["package"] != plan[0]):
-        return _act(package, plan[0]) if plan else None
+        return _act(package, plan[0], "package") if plan else None
     if not filled.get("cabinet") or (plan and filled["cabinet"] != plan[1]):
-        return _act(target, plan[1]) if plan else None
-    positive = [r for r in refs if re.search(r"kích hoạt|nhận sách|mở kh(?:óa|oá)", r["region"], re.I)
-                and not re.search(r"hủy|huỷ|đổi", r["region"], re.I)]
-    return _act(_find(positive, r"^Xác nhận"))
+        return _act(target, plan[1], "cabinet") if plan else None
+    positive = [r for r in refs if re.search(r"kích hoạt|nhận (?:sách|ấn bản)|mở kh(?:óa|oá)|mở tủ", r["region"], re.I)
+                and not re.search(r"hủy|huỷ|đổi|trả lại", r["region"], re.I)]
+    return _act(_find(positive, r"^Xác nhận|^Mở tủ|^Kích hoạt"))
 
 
-def rule_choice(snapshot: Snapshot, ctx: StepContext) -> tuple[RefItem, str] | None:
+def rule_choice(snapshot: Snapshot, ctx: StepContext) -> tuple[RefItem, str, str] | None:
     """Thu hẹp câu hỏi cho model khi tiêu chí bảo quản đổi hoặc tên lựa chọn khác."""
     notes = ctx.get("memory", {}).get("observations", {})
     if not notes.get("dossier") or not notes.get("rules"):
         return None
     refs = [r for r in snapshot.get("refs", []) if r.get("opacity", 1) >= 0.05]
-    package = _find(refs, r"bao gói", "combobox")
-    cabinet = _find(refs, r"ngăn tủ", "combobox")
+    package, cabinet = _preservation_controls(refs)
     filled = ctx.get("form_values") or {}
     if not package or filled.get("cabinet"):
         return None
@@ -200,7 +222,25 @@ def rule_choice(snapshot: Snapshot, ctx: StepContext) -> tuple[RefItem, str] | N
         "interactive_refs. Trường value phải là một lựa chọn hợp lệ của trường hiện tại.\n" +
         json.dumps(evidence, ensure_ascii=False)
     )
-    return item, prompt
+    return item, prompt, "cabinet" if cabinet else "package"
+
+
+_PAY = r"^(?:Thanh toán (?:tiền )?cọc|Nộp tiền cọc|Gửi tiền cọc)"
+_PAYMENT_CONTROLS = (
+    ("artifact_stamp", r"mã tem|tem (?:ấn bản|lưu chiểu)|mã lưu chiểu", "combobox", "selected_stamp"),
+    ("receiver", r"tài khoản nhận|tài khoản thụ hưởng|người nhận cọc", "textbox", "wallet_receiver"),
+    ("amount", r"số tiền|tiền cọc|mức cọc|khoản cọc", "textbox", "deposit_amount"),
+)
+
+
+def payment_field(item: RefItem) -> str:
+    """Luôn đưa cả nhãn thay thế qua cùng kiểm tra nguồn và hậu kiểm giao dịch."""
+    if item["role"] == "button" and re.search(_PAY, item["name"], re.I):
+        return "pay"
+    for field, label, role, _ in _PAYMENT_CONTROLS:
+        if item["role"] == role and re.search(label, item["name"], re.I):
+            return field
+    return ""
 
 
 def _cashier(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Action | None:
@@ -214,26 +254,23 @@ def _cashier(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Ac
         if retry:
             return _act(retry)
 
-    receiver = _fact(ctx, "wallet_receiver")
-    amount = _fact(ctx, "deposit_amount")
-    if not receiver or not amount:
-        return _act(close or _find(refs, r"khay ví|thẻ ví"))
-    stamp = _fact(ctx, "selected_stamp")
-    if not stamp:
+    if not _fact(ctx, "wallet_receiver") or not _fact(ctx, "deposit_amount"):
+        return _act(close or _find(refs, r"khay ví|thẻ ví|ví thành viên|thông tin ví|ví điện tử|chi tiết ví"))
+    if not _fact(ctx, "selected_stamp"):
         return {"type": "done", "reason": "Thiếu tem đã xác thực, dừng trước khi gửi cọc."}
-    pay = _find(refs, r"^Thanh toán cọc")
+    pay = _find(refs, _PAY)
     if not pay:
-        return _act(close or _find(refs, r"máy thu ngân"))
+        if any(r["role"] in ("textbox", "combobox") for r in refs):
+            return None
+        return _act(close or _find(refs, r"máy thu ngân|quầy đặt cọc|máy đặt cọc|trạm thanh toán"))
     controls = [r for r in refs if r["region"] == pay["region"]]
     # Form mới có thể đã xuất hiện trước khi cổng an toàn xóa dữ liệu nhập cũ.
     filled = {} if (ctx.get("page_events") or {}).get("form_rebuilt") else ctx.get("form_values") or {}
-    for field, label, role, value in (
-        ("artifact_stamp", "mã tem", "combobox", stamp),
-        ("receiver", "tài khoản nhận", "textbox", receiver),
-        ("amount", "số tiền", "textbox", amount),
-    ):
+    for field, _, _, key in _PAYMENT_CONTROLS:
+        value = _fact(ctx, key)
         if filled.get(field) != value:
-            return _act(_find(controls, label, role), value)
+            candidates = [r for r in controls if payment_field(r) == field]
+            return _act(candidates[0], value, field) if len(candidates) == 1 else None
     wallet = _find(controls, r"nguồn ví", "combobox")
     if wallet and (not filled.get("wallet_source") or filled["wallet_source"] not in (wallet.get("options") or [])):
         options = [v for v in (wallet.get("options") or []) if v and not v.startswith("—")]
@@ -243,7 +280,7 @@ def _cashier(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Ac
     pledge = _find(controls, r"cam kết", "checkbox")
     if pledge and (not pledge.get("checked") or not filled.get("return_pledge")):
         return _act(pledge)
-    return _act(pay)
+    return _act(pay, field="pay")
 
 
 def plan_action(snapshot: Snapshot, route: ModelRoute, ctx: StepContext) -> Action | None:
