@@ -132,13 +132,16 @@ def _confirm_stamp(snapshot: Snapshot, memory: dict[str, Any], room_changed: boo
     """Trả về mã tem, kênh xác thực và bằng chứng khi có kết quả đáng tin cậy."""
     pending = memory.pop("_lock_attempt", None)
     completed = memory["progress_log"].get("rooms_completed", [])
-    if pending and room_changed and len(completed) > pending["rooms_before"]:
+    rooms_before = pending.get("rooms_before") if isinstance(pending, dict) else None
+    stamp = pending.get("stamp") if isinstance(pending, dict) else None
+    if (room_changed and type(rooms_before) is int and 0 <= rooms_before < len(completed)
+            and isinstance(stamp, str) and re.fullmatch(r"LC-[0-9]{2}", stamp)):
         log = memory["tried_actions_log"]
         last = log[-1] if log else {}
         fingerprint = last.get("fingerprint", "")
         if (last.get("ok") and last.get("gate_verdict") == "ALLOW"
                 and re.search(r"mở chốt\b", fingerprint, re.I)):
-            return pending["stamp"], "action_result", fingerprint
+            return stamp, "action_result", fingerprint
 
     text = snapshot.get("text", "")
     sources = [text, *snapshot.get("statuses", [])]
