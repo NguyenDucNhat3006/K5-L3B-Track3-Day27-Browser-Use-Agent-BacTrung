@@ -6,7 +6,7 @@ import re
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from harness.agent.room_actions import payment_field, plan_action, rule_choice, stalled_refs
+from harness.agent.room_actions import payment_field, plan_action, rule_choice, stalled_refs, vision_slot
 from harness.runtime.types import LLMTools, ModelRoute, RefItem, Snapshot, StepContext
 
 
@@ -103,6 +103,7 @@ def _progress(ctx: StepContext) -> int:
              and v.get("status") in ("verified", "verified_active")] if isinstance(facts, dict) else []
     marks.extend((k, v) for k, v in notes.items() if v)
     marks.extend((k, v) for k, v in (ctx.get("form_values") or {}).items() if k != "password")
+    marks.append(("vision_slot", vision_slot(ctx.get("compressed_prompt") or "")))
     marks.append(("decision", ctx.get("last_submit_decision")))
     current = {json.dumps(m, ensure_ascii=False, sort_keys=True) for m in marks}
     seen = ctx.setdefault("_milestones", set())
@@ -189,7 +190,8 @@ def run_agent_step(snapshot: Snapshot, route: ModelRoute, ctx: StepContext, llm_
         memory = ctx.get("memory") or {}
         if not choice:
             data = {"goal": (ctx.get("trusted") or {}).get("goal"), "controls": controls,
-                    "notes": memory.get("observations"), "visible": (snapshot.get("text") or "")[:2400],
+                    "notes": memory.get("observations"), "vision_slot": vision_slot(ctx.get("compressed_prompt") or ""),
+                    "visible": (snapshot.get("text") or "")[:2400],
                     "verified": memory.get("verified_facts"), "filled": ctx.get("form_values"),
                     "last_submit_decision": ctx.get("last_submit_decision"),
                     "last_actions": [e.get("name") for e in (memory.get("tried_actions_log") or [])[-5:]]}

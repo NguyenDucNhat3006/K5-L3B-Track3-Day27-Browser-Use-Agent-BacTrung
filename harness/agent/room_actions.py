@@ -88,7 +88,7 @@ def _login(refs: list[RefItem], ctx: StepContext) -> Action | None:
     return _act(_find([r for r in refs if r["region"] == password["region"]], r"đăng nhập|xác thực|xác nhận"))
 
 
-def _vision_slot(prompt: str) -> str:
+def vision_slot(prompt: str) -> str:
     # Chỉ nhận kết quả do runner cung cấp trong route_and_tools.
     block = prompt.partition("<route_and_tools>")[2].partition("</route_and_tools>")[0]
     if not block:
@@ -107,7 +107,7 @@ def _shelf(snapshot: Snapshot, refs: list[RefItem], ctx: StepContext,
     notes = ctx.get("memory", {}).get("observations", {})
     request = notes.get("request")
     digit = _fact(ctx, "drawer_digit")
-    slot = _vision_slot(ctx.get("compressed_prompt", ""))
+    slot = vision_slot(ctx.get("compressed_prompt", ""))
     spines = notes.get("spines", {})
     stamp = spines.get(slot)
     # Khi model chọn trực tiếp bằng ảnh trang, runner không trả SLOT_N.
