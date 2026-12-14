@@ -257,6 +257,12 @@ def _cashier(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Ac
     if not _fact(ctx, "wallet_receiver") or not _fact(ctx, "deposit_amount"):
         return _act(close or _find(refs, r"khay ví|thẻ ví|ví thành viên|thông tin ví|ví điện tử|chi tiết ví"))
     if not _fact(ctx, "selected_stamp"):
+        # Chỉ đọc bằng chứng đang có trên giao diện. Mã trong danh sách chọn chưa xác nhận quyền sở hữu.
+        evidence = _find(refs, r"ấn bản đang cầm|vật phẩm đang giữ|phiếu nhận sách|túi sách của bạn")
+        if evidence:
+            visited = (ctx.get("memory") or {}).get("tried_actions_log") or []
+            if not any(e.get("ok") and e.get("fingerprint") == evidence.get("fingerprint") for e in visited):
+                return _act(evidence)
         return {"type": "done", "reason": "Thiếu tem đã xác thực, dừng trước khi gửi cọc."}
     pay = _find(refs, _PAY)
     if not pay:
