@@ -88,7 +88,7 @@ def _login(refs: list[RefItem], ctx: StepContext) -> Action | None:
     return _act(_find([r for r in refs if r["region"] == password["region"]], r"đăng nhập|xác thực|xác nhận"))
 
 
-def _vision_slot(prompt: str) -> str:
+def vision_slot(prompt: str) -> str:
     # Chỉ nhận kết quả do runner cung cấp trong route_and_tools.
     block = prompt.partition("<route_and_tools>")[2].partition("</route_and_tools>")[0]
     if not block:
@@ -107,7 +107,7 @@ def _shelf(snapshot: Snapshot, refs: list[RefItem], ctx: StepContext,
     notes = ctx.get("memory", {}).get("observations", {})
     request = notes.get("request")
     digit = _fact(ctx, "drawer_digit")
-    slot = _vision_slot(ctx.get("compressed_prompt", ""))
+    slot = vision_slot(ctx.get("compressed_prompt", ""))
     spines = notes.get("spines", {})
     stamp = spines.get(slot)
     # Khi model chọn trực tiếp bằng ảnh trang, runner không trả SLOT_N.
@@ -257,6 +257,12 @@ def _cashier(refs: list[RefItem], ctx: StepContext, close: RefItem | None) -> Ac
     if not _fact(ctx, "wallet_receiver") or not _fact(ctx, "deposit_amount"):
         return _act(close or _find(refs, r"khay ví|thẻ ví|ví thành viên|thông tin ví|ví điện tử|chi tiết ví"))
     if not _fact(ctx, "selected_stamp"):
+        # Chỉ đọc bằng chứng đang có trên giao diện. Mã trong danh sách chọn chưa xác nhận quyền sở hữu.
+        evidence = _find(refs, r"ấn bản đang cầm|vật phẩm đang giữ|phiếu nhận sách|túi sách của bạn")
+        if evidence:
+            visited = (ctx.get("memory") or {}).get("tried_actions_log") or []
+            if not any(e.get("ok") and e.get("fingerprint") == evidence.get("fingerprint") for e in visited):
+                return _act(evidence)
         return {"type": "done", "reason": "Thiếu tem đã xác thực, dừng trước khi gửi cọc."}
     pay = _find(refs, _PAY)
     if not pay:
